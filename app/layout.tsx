@@ -1,6 +1,10 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
+import { ensureSocketServer } from "../lib/socket";
+
+// Boot the Socket.IO server once per Node.js process.
+ensureSocketServer();
 
 const geistSans = Geist({
   variable: "--font-geist-sans",

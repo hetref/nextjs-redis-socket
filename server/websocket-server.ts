@@ -10,15 +10,17 @@
 import { createServer } from "http";
 import { Server } from "socket.io";
 import { WebSocketServer } from "ws";
-import { redis } from "../lib/redis";
+import { redis } from "@/lib/redis";
 import type {
     ClientToServerEvents,
     ServerToClientEvents,
     SocketMessage,
-} from "../types/socket-events";
+} from "@/types/socket-events";
 
 const MESSAGE_LIST_KEY = "realtime:messages";
 const POLL_INTERVAL_MS = 500;
+const MESSAGE_TTL_SECONDS = 3600;
+const MESSAGE_LIST_MAX = 100;
 
 export async function startWebSocketServer(): Promise<void> {
     const socketPort = Number(process.env.SOCKET_PORT ?? 3001);
@@ -53,8 +55,8 @@ export async function startWebSocketServer(): Promise<void> {
         }
     });
 
-    // Track how many messages we've already broadcast from Redis.
-    let lastIndex = 0;
+    // Track the most recent message id we've already broadcast.
+    let lastSeenId: string | null = null;
 
     const parseMessage = (item: unknown): SocketMessage | null => {
         if (typeof item === "string") {
@@ -75,32 +77,69 @@ export async function startWebSocketServer(): Promise<void> {
 
     const pollRedis = async () => {
         try {
-            const length = await redis.llen(MESSAGE_LIST_KEY);
-            if (length > lastIndex) {
-                const items = await redis.lrange(
-                    MESSAGE_LIST_KEY,
-                    lastIndex,
-                    length - 1
-                );
-                lastIndex = length;
+            const items = await redis.lrange(MESSAGE_LIST_KEY, 0, MESSAGE_LIST_MAX - 1);
+            if (items.length === 0) {
+                return;
+            }
 
-                for (const item of items) {
-                    const payload = parseMessage(item);
-                    if (payload) {
-                        io.emit("message", payload);
-                    }
+            const newest = parseMessage(items[0]);
+            if (!newest) {
+                return;
+            }
+
+            if (!lastSeenId) {
+                // First poll after boot: set cursor to newest without re-emitting history.
+                lastSeenId = newest.id;
+                return;
+            }
+
+            // Find messages newer than the last seen id (list is newest -> oldest).
+            const lastSeenIndex = items.findIndex((item) => {
+                const parsed = parseMessage(item);
+                return parsed?.id === lastSeenId;
+            });
+
+            const unseen = lastSeenIndex === -1 ? items : items.slice(0, lastSeenIndex);
+            if (unseen.length === 0) {
+                return;
+            }
+
+            // Emit in chronological order (oldest -> newest) for a smooth UI.
+            for (const item of unseen.reverse()) {
+                const payload = parseMessage(item);
+                if (payload) {
+                    io.emit("message", payload);
                 }
             }
+
+            lastSeenId = newest.id;
         } catch (error) {
             console.error("[redis] polling error", error);
         }
     };
 
-    // Initialize cursor to the current list length so we only emit new messages.
-    lastIndex = await redis.llen(MESSAGE_LIST_KEY);
+    // Touch Redis so we only emit new messages going forward.
+    const initialItems = await redis.lrange(MESSAGE_LIST_KEY, 0, 0);
+    if (initialItems.length > 0) {
+        const initialMessage = parseMessage(initialItems[0]);
+        if (initialMessage) {
+            lastSeenId = initialMessage.id;
+        }
+    }
     setInterval(() => {
         void pollRedis();
     }, POLL_INTERVAL_MS);
+
+    const storeMessage = async (payload: SocketMessage) => {
+        try {
+            // Keep the latest 100 messages and expire after one hour.
+            await redis.lpush(MESSAGE_LIST_KEY, payload);
+            await redis.ltrim(MESSAGE_LIST_KEY, 0, MESSAGE_LIST_MAX - 1);
+            await redis.expire(MESSAGE_LIST_KEY, MESSAGE_TTL_SECONDS);
+        } catch (error) {
+            console.error("[redis] failed to store message", error);
+        }
+    };
 
     // WebSocket lifecycle: connect -> message -> disconnect.
     io.on("connection", (socket) => {
@@ -108,8 +147,7 @@ export async function startWebSocketServer(): Promise<void> {
 
         socket.on("message", (payload) => {
             // Client -> WebSocket Server -> Redis -> WebSocket broadcast.
-            // Store the object directly; Upstash will serialize it to JSON.
-            void redis.rpush(MESSAGE_LIST_KEY, payload);
+            void storeMessage(payload);
         });
 
         socket.on("disconnect", (reason) => {

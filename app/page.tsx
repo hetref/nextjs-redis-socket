@@ -29,6 +29,21 @@ export default function Home() {
   const [messages, setMessages] = useState<SocketMessage[]>([]);
 
   useEffect(() => {
+    const loadHistory = async () => {
+      try {
+        const response = await fetch("/api/messages");
+        if (!response.ok) {
+          return;
+        }
+        const history = (await response.json()) as SocketMessage[];
+        setMessages(history);
+      } catch {
+        // History is optional; live updates still work if it fails.
+      }
+    };
+
+    void loadHistory();
+
     const socket = io(SOCKET_URL, {
       transports: ["websocket"],
     });
